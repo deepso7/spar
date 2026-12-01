@@ -6,14 +6,14 @@ use std::str::FromStr;
 use std::time::{Duration, Instant};
 
 use minip2p::{
-    BindError, Bytes, ConnectId, ConnectOutcome, ConnectionId, Endpoint, EndpointBuilder,
+    BindError, Bytes, ConnectId, ConnectOutcome, Endpoint, EndpointBuilder,
     EndpointEvent, EndpointWaitOutcome, Multiaddr, NatConfig, NatEvent, Path, PeerAddr, PeerId,
-    Protocol, ReservationPolicy, StreamId, StreamWriteError, StreamWriter, SwarmRuntimeError,
+    Protocol, ReservationPolicy, SendError, StreamKey, SwarmRuntimeError,
 };
 
 pub const AGENT: &str = "spar/0.1.7";
 /// Crate version of the sparred stack (minip2p-rs from crates.io).
-pub const STACK: &str = "minip2p-rs 0.11.1";
+pub const STACK: &str = "minip2p-rs 0.15.0";
 pub const ECHO_PROTOCOL: &str = "/spar/echo/1.0.0";
 pub const FRAME_LEN: usize = 16;
 pub const MAX_RTT_SAMPLES: usize = 50_000;
@@ -123,8 +123,8 @@ fn bind_endpoint(
     }
 }
 
-/// A failed reset of a stream that already ended. 0.11.1 reports it only
-/// as transport detail text (`StreamResetFailed`), with no typed kind.
+/// A failed reset of a stream that already ended, reported as transport
+/// detail text (`StreamResetFailed`), with no typed kind.
 fn is_reset_noise(err: &SwarmRuntimeError) -> bool {
     format!("{err:?}").contains("StreamReset")
 }
@@ -255,8 +255,8 @@ fn wait_ping_rtt(
             Some(EndpointEvent::PingRttMeasured { peer_id, rtt_ms, .. }) if peer_id == *peer => {
                 return Ok(rtt_ms);
             }
-            Some(EndpointEvent::PingTimeout { peer_id, .. }) if peer_id == *peer => {
-                return Err("builtin ping timed out".into());
+            Some(EndpointEvent::PingFailed { peer_id, cause, .. }) if peer_id == *peer => {
+                return Err(format!("builtin ping failed: {cause:?}").into());
             }
             Some(EndpointEvent::Error(err)) => {
                 if is_reset_noise(&err) {
@@ -348,109 +348,44 @@ pub fn push_rtt_sample(samples: &mut Vec<u64>, rtt_us: u64, received: u64, strid
     }
 }
 
-/// Echo and relay-bridge writes on minip2p's [`StreamWriter`], which holds
-/// at most one pending write per stream. A forwarder can receive more for a
-/// stream while that write is pending; those bytes queue here and go out,
-/// FIN last, once the writer reports the pending write accepted. Callers
-/// bound what they queue (spar's dialers cap in-flight echoes).
-pub struct Forwarder {
-    writer: StreamWriter,
-    /// Bytes behind the pending write, and whether a FIN follows them.
-    backlog: HashMap<(ConnectionId, StreamId), (Vec<u8>, bool)>,
-}
+/// Echo and relay-bridge writes. Since ADR 0030 the Endpoint owns the
+/// write queue: `send_stream` sends what fits and queues the rest within
+/// the builder's `write_budget` (default 8 MiB). Callers still cap
+/// in-flight echoes. `observe` is a no-op kept so existing call sites
+/// compile; the engine now resends on Writable itself.
+pub struct Forwarder;
 
 impl Default for Forwarder {
     fn default() -> Self {
-        Self {
-            writer: StreamWriter::new(FORWARD_BUDGET),
-            backlog: HashMap::new(),
-        }
+        Self
     }
 }
-
-/// Bytes of unsent tails the forwarder's writer may hold across streams.
-const FORWARD_BUDGET: usize = 64 * 1024 * 1024;
 
 impl Forwarder {
     pub fn send(
         &mut self,
         ep: &mut Endpoint,
-        conn: ConnectionId,
-        stream: StreamId,
+        stream: StreamKey,
         data: impl Into<Bytes>,
-    ) -> Result<(), StreamWriteError> {
-        if let Some((buf, _)) = self.backlog.get_mut(&(conn, stream)) {
-            buf.extend_from_slice(&data.into());
-            return Ok(());
-        }
-        match self.writer.write(ep, conn, stream, data) {
-            Ok(_) => Ok(()),
-            Err(StreamWriteError::Busy { unsent, .. }) => {
-                self.backlog
-                    .insert((conn, stream), (unsent.to_vec(), false));
-                Ok(())
-            }
-            Err(err) => Err(err),
-        }
+    ) -> Result<(), SendError> {
+        ep.send_stream(stream, data)
     }
 
-    /// Half-close once everything sent so far has been accepted.
+    /// Half-close once everything sent so far has been accepted or queued.
     pub fn close_write(
         &mut self,
         ep: &mut Endpoint,
-        conn: ConnectionId,
-        stream: StreamId,
-    ) -> Result<(), StreamWriteError> {
-        if let Some((_, close)) = self.backlog.get_mut(&(conn, stream)) {
-            *close = true;
-            return Ok(());
-        }
-        self.writer.close_write(ep, conn, stream)
+        stream: StreamKey,
+    ) -> Result<(), minip2p::DriverError> {
+        ep.close_stream_write(stream)
     }
 
-    pub fn forget(&mut self, conn: ConnectionId, stream: StreamId) {
-        self.writer.forget(conn, stream);
-        self.backlog.remove(&(conn, stream));
+    pub fn forget(&mut self, ep: &mut Endpoint, stream: StreamKey) {
+        let _ = ep.abandon_stream(stream);
     }
 
-    /// Follow every event: the writer resends on Writable; an accepted write
-    /// releases the stream's backlog; ended streams drop what they held.
-    pub fn observe(&mut self, ep: &mut Endpoint, event: &EndpointEvent) {
-        if let Some(done) = self.writer.observe(ep, event)
-            && let Some((buf, close)) = self.backlog.remove(&(done.conn_id, done.stream_id))
-        {
-            let (conn, stream) = (done.conn_id, done.stream_id);
-            let mut sent = Ok(());
-            if !buf.is_empty() {
-                sent = self.writer.write(ep, conn, stream, buf).map(drop);
-            }
-            if close && sent.is_ok() {
-                sent = self.writer.close_write(ep, conn, stream);
-            }
-            if let Err(err) = sent {
-                if !err.is_stream_gone() {
-                    eprintln!("[spar] forward conn={conn} stream={stream} failed: {err}");
-                }
-                self.forget(conn, stream);
-                let _ = ep.reset_stream(conn, stream);
-            }
-        }
-        match event {
-            EndpointEvent::StreamClosed {
-                conn_id, stream_id, ..
-            }
-            | EndpointEvent::StreamWriteStopped {
-                conn_id, stream_id, ..
-            } => {
-                self.backlog.remove(&(*conn_id, *stream_id));
-            }
-            EndpointEvent::ConnectionClosed { conn_id, .. }
-            | EndpointEvent::ConnectionReplaced { old: conn_id, .. } => {
-                self.backlog.retain(|(c, _), _| c != conn_id);
-            }
-            _ => {}
-        }
-    }
+    /// No-op: the Endpoint now observes writable/close itself (ADR 0030).
+    pub fn observe(&mut self, _ep: &mut Endpoint, _event: &EndpointEvent) {}
 }
 
 #[derive(Default)]
@@ -634,8 +569,7 @@ pub fn run_dial_collect(opts: DialOpts) -> DialResult {
 fn wait_stream_ready(
     endpoint: &mut Endpoint,
     peer: &PeerId,
-    conn: ConnectionId,
-    stream: StreamId,
+    stream: StreamKey,
     timeout: Duration,
     mut track: Option<&mut PunchTrack>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
@@ -665,14 +599,12 @@ fn wait_stream_ready(
             }
             Some(EndpointEvent::StreamReady {
                 peer_id,
-                conn_id,
-                stream_id,
+                stream: ready,
                 protocol_id,
                 initiated_locally: true,
                 ..
             }) if peer_id == *peer
-                && conn_id == conn
-                && stream_id == stream
+                && ready == stream
                 && protocol_id == ECHO_PROTOCOL =>
             {
                 return Ok(());
@@ -693,10 +625,10 @@ fn open_echo(
     endpoint: &mut Endpoint,
     peer: &PeerId,
     track: Option<&mut PunchTrack>,
-) -> Result<(ConnectionId, StreamId), Box<dyn std::error::Error + Send + Sync>> {
-    let (conn, stream) = endpoint.open_stream(peer, ECHO_PROTOCOL)?;
-    wait_stream_ready(endpoint, peer, conn, stream, Duration::from_secs(15), track)?;
-    Ok((conn, stream))
+) -> Result<StreamKey, Box<dyn std::error::Error + Send + Sync>> {
+    let stream = endpoint.open_stream(peer, ECHO_PROTOCOL)?;
+    wait_stream_ready(endpoint, peer, stream, Duration::from_secs(15), track)?;
+    Ok(stream)
 }
 
 fn run_dial_collect_inner(
@@ -735,11 +667,10 @@ fn run_dial_collect_inner(
         )?);
     }
 
-    let (conn, stream) = endpoint.open_stream(&peer, ECHO_PROTOCOL)?;
+    let stream = endpoint.open_stream(&peer, ECHO_PROTOCOL)?;
     wait_stream_ready(
         &mut endpoint,
         &peer,
-        conn,
         stream,
         Duration::from_secs(15),
         None,
@@ -766,11 +697,10 @@ fn run_dial_collect_inner(
         128
     };
 
-    // One frame in flight at a time: a Full tail stays with the writer,
+    // One frame in flight at a time: a queued tail stays in the Endpoint,
     // which resends it on StreamWritable; the next frame waits for it.
-    let mut writer = StreamWriter::new(frame_len);
     loop {
-        let blocked = outstanding.len() >= max_outstanding || writer.is_pending(conn, stream);
+        let blocked = outstanding.len() >= max_outstanding || endpoint.is_write_pending(stream);
         let wait_for = if closing {
             Instant::now() + Duration::from_secs(5)
         } else if blocked {
@@ -781,9 +711,6 @@ fn run_dial_collect_inner(
         };
 
         let event = wait_until(&mut endpoint, wait_for)?;
-        if let Some(ev) = &event {
-            writer.observe(&mut endpoint, ev);
-        }
         match event {
             None => {
                 if closing {
@@ -793,11 +720,11 @@ fn run_dial_collect_inner(
                     .max_echo_duration
                     .is_some_and(|d| echo_start.elapsed() >= d);
                 if sent >= opts.count || duration_done {
-                    writer.close_write(&mut endpoint, conn, stream)?;
+                    endpoint.close_stream_write(stream)?;
                     closing = true;
                     continue;
                 }
-                if outstanding.len() >= max_outstanding || writer.is_pending(conn, stream) {
+                if outstanding.len() >= max_outstanding || endpoint.is_write_pending(stream) {
                     continue;
                 }
                 sent += 1;
@@ -807,8 +734,8 @@ fn run_dial_collect_inner(
                     frame.extend(std::iter::repeat_n(0xAB, opts.payload));
                 }
                 let len = frame.len() as u64;
-                writer
-                    .write(&mut endpoint, conn, stream, frame)
+                endpoint
+                    .send_stream(stream, frame)
                     .map_err(|err| format!("send_stream failed: {err}"))?;
                 bytes_sent += len;
                 outstanding.insert(seq, Instant::now());
@@ -816,10 +743,10 @@ fn run_dial_collect_inner(
             }
             Some(EndpointEvent::StreamData {
                 peer_id,
-                stream_id,
+                stream: ev_stream,
                 data,
                 ..
-            }) if peer_id == peer && stream_id == stream => {
+            }) if peer_id == peer && ev_stream == stream => {
                 bytes_recv += data.len() as u64;
                 frames.push(&data);
                 while let Some(frame) = frames.pop(frame_len) {
@@ -838,11 +765,11 @@ fn run_dial_collect_inner(
                 }
             }
             Some(EndpointEvent::StreamRemoteWriteClosed {
-                peer_id, stream_id, ..
+                peer_id, stream: ev_stream, ..
             })
             | Some(EndpointEvent::StreamClosed {
-                peer_id, stream_id, ..
-            }) if peer_id == peer && stream_id == stream => break,
+                peer_id, stream: ev_stream, ..
+            }) if peer_id == peer && ev_stream == stream => break,
             Some(EndpointEvent::Error(err)) => return Err(format!("swarm error: {err:?}").into()),
             Some(_) => {}
         }
@@ -891,11 +818,10 @@ pub fn run_reconnect_once(
         other => return Err(format!("connect failed: {other:?}").into()),
     }
     wait_peer_ready(&mut endpoint, &peer, Duration::from_secs(20))?;
-    let (conn, stream) = endpoint.open_stream(&peer, ECHO_PROTOCOL)?;
+    let stream = endpoint.open_stream(&peer, ECHO_PROTOCOL)?;
     wait_stream_ready(
         &mut endpoint,
         &peer,
-        conn,
         stream,
         Duration::from_secs(15),
         None,
@@ -910,30 +836,26 @@ pub fn run_reconnect_once(
     let mut closing = false;
     let frame_len = FRAME_LEN + payload;
     let t0 = Instant::now();
-    let mut writer = StreamWriter::new(frame_len);
 
     loop {
         let wait_for = if closing {
             Instant::now() + Duration::from_secs(5)
-        } else if writer.is_pending(conn, stream) {
+        } else if endpoint.is_write_pending(stream) {
             Instant::now() + BLOCKED_WAIT
         } else {
             next_send
         };
         let event = wait_until(&mut endpoint, wait_for)?;
-        if let Some(ev) = &event {
-            writer.observe(&mut endpoint, ev);
-        }
         match event {
             None => {
                 if closing {
                     break;
                 }
-                if writer.is_pending(conn, stream) {
+                if endpoint.is_write_pending(stream) {
                     continue;
                 }
                 if sent >= echoes {
-                    writer.close_write(&mut endpoint, conn, stream)?;
+                    endpoint.close_stream_write(stream)?;
                     closing = true;
                     continue;
                 }
@@ -942,18 +864,18 @@ pub fn run_reconnect_once(
                 if payload > 0 {
                     frame.extend(std::iter::repeat_n(0xCD, payload));
                 }
-                writer
-                    .write(&mut endpoint, conn, stream, frame)
+                endpoint
+                    .send_stream(stream, frame)
                     .map_err(|err| format!("send_stream failed: {err}"))?;
                 outstanding.insert(sent, Instant::now());
                 next_send = Instant::now();
             }
             Some(EndpointEvent::StreamData {
                 peer_id,
-                stream_id,
+                stream: ev_stream,
                 data,
                 ..
-            }) if peer_id == peer && stream_id == stream => {
+            }) if peer_id == peer && ev_stream == stream => {
                 frames.push(&data);
                 while let Some(frame) = frames.pop(frame_len) {
                     if frame.len() < FRAME_LEN {
@@ -975,11 +897,11 @@ pub fn run_reconnect_once(
                 }
             }
             Some(EndpointEvent::StreamRemoteWriteClosed {
-                peer_id, stream_id, ..
+                peer_id, stream: ev_stream, ..
             })
             | Some(EndpointEvent::StreamClosed {
-                peer_id, stream_id, ..
-            }) if peer_id == peer && stream_id == stream => break,
+                peer_id, stream: ev_stream, ..
+            }) if peer_id == peer && ev_stream == stream => break,
             Some(EndpointEvent::Error(err)) => return Err(format!("swarm error: {err:?}").into()),
             Some(_) => {}
         }
@@ -1004,8 +926,8 @@ pub fn run_listen_loop(
         .ok_or("listen produced no addresses")?;
     let _ = addr_tx.send(first);
 
-    // HashMap keyed by peer; streams are (conn, stream) because StreamId is per-connection.
-    let mut streams: HashMap<PeerId, HashSet<(ConnectionId, StreamId)>> = HashMap::new();
+    // HashMap keyed by peer; each stream is a StreamKey (connection + id).
+    let mut streams: HashMap<PeerId, HashSet<StreamKey>> = HashMap::new();
     let mut fwd = Forwarder::default();
     while !stop.load(Ordering::SeqCst) {
         let Some(event) = wait_duration(&mut endpoint, Duration::from_millis(100))? else {
@@ -1020,72 +942,52 @@ pub fn run_listen_loop(
 fn handle_listen_echo(
     endpoint: &mut Endpoint,
     event: EndpointEvent,
-    streams: &mut HashMap<PeerId, HashSet<(ConnectionId, StreamId)>>,
+    streams: &mut HashMap<PeerId, HashSet<StreamKey>>,
     fwd: &mut Forwarder,
 ) {
     match event {
         EndpointEvent::StreamReady {
             peer_id,
-            conn_id,
-            stream_id,
+            stream,
             protocol_id,
             initiated_locally: false,
             ..
         } if protocol_id == ECHO_PROTOCOL => {
-            eprintln!("[listen] echo-stream peer={peer_id} conn={conn_id} stream={stream_id}");
-            streams
-                .entry(peer_id)
-                .or_default()
-                .insert((conn_id, stream_id));
+            eprintln!("[listen] echo-stream peer={peer_id} stream={stream}");
+            streams.entry(peer_id).or_default().insert(stream);
         }
         EndpointEvent::StreamData {
             peer_id,
-            conn_id,
-            stream_id,
+            stream,
             data,
             ..
         } => {
-            let active = streams
-                .get(&peer_id)
-                .is_some_and(|s| s.contains(&(conn_id, stream_id)));
+            let active = streams.get(&peer_id).is_some_and(|s| s.contains(&stream));
             if !active {
                 return;
             }
-            // Echo the owned Bytes back; the forwarder holds what does not fit.
-            if let Err(err) = fwd.send(endpoint, conn_id, stream_id, data) {
+            // Echo the owned Bytes back; the endpoint queues what does not fit.
+            if let Err(err) = fwd.send(endpoint, stream, data) {
                 if !err.is_stream_gone() {
                     eprintln!("[listen] echo send failed: {err}");
                 }
-                fwd.forget(conn_id, stream_id);
+                fwd.forget(endpoint, stream);
                 if let Some(set) = streams.get_mut(&peer_id) {
-                    set.remove(&(conn_id, stream_id));
+                    set.remove(&stream);
                 }
             }
         }
-        EndpointEvent::StreamRemoteWriteClosed {
-            peer_id,
-            conn_id,
-            stream_id,
-            ..
-        } => {
-            if streams
-                .get(&peer_id)
-                .is_some_and(|s| s.contains(&(conn_id, stream_id)))
-            {
-                let _ = fwd.close_write(endpoint, conn_id, stream_id);
+        EndpointEvent::StreamRemoteWriteClosed { peer_id, stream, .. } => {
+            if streams.get(&peer_id).is_some_and(|s| s.contains(&stream)) {
+                let _ = fwd.close_write(endpoint, stream);
                 if let Some(set) = streams.get_mut(&peer_id) {
-                    set.remove(&(conn_id, stream_id));
+                    set.remove(&stream);
                 }
             }
         }
-        EndpointEvent::StreamClosed {
-            peer_id,
-            conn_id,
-            stream_id,
-            ..
-        } => {
+        EndpointEvent::StreamClosed { peer_id, stream, .. } => {
             if let Some(set) = streams.get_mut(&peer_id) {
-                set.remove(&(conn_id, stream_id));
+                set.remove(&stream);
             }
         }
         EndpointEvent::Nat(ev) => print_nat("listen", &ev),
@@ -1361,7 +1263,7 @@ pub fn run_listen_relay(
 
     let until = Instant::now() + Duration::from_secs(20);
     let mut reserved = false;
-    let mut streams: HashMap<PeerId, HashSet<(ConnectionId, StreamId)>> = HashMap::new();
+    let mut streams: HashMap<PeerId, HashSet<StreamKey>> = HashMap::new();
     let mut fwd = Forwarder::default();
     while Instant::now() < until && !reserved {
         match wait_until(&mut endpoint, until)? {
@@ -1505,7 +1407,7 @@ fn run_dial_nat_inner(
         ))?;
     }
     let opened = open_echo(&mut endpoint, &peer, Some(&mut track));
-    let (mut conn, mut stream) = match opened {
+    let mut stream = match opened {
         Ok(ids) => ids,
         Err(err) if err.to_string().contains("path upgraded") => {
             track.punch_upgraded = true;
@@ -1536,20 +1438,17 @@ fn run_dial_nat_inner(
     let frame_len = FRAME_LEN + payload;
     let echo_t0 = Instant::now();
     let us = endpoint.peer_id().to_string();
-    let mut writer = StreamWriter::new(frame_len);
 
     while received < count && fatal.is_none() {
         if reopen {
-            writer.forget(conn, stream);
-            let _ = endpoint.abandon_stream(conn, stream);
+            let _ = endpoint.abandon_stream(stream);
             sent = 0;
             received = 0;
             outstanding.clear();
             frames = FrameBuf::default();
             let reopened = open_echo(&mut endpoint, &peer, Some(&mut track));
             match reopened {
-                Ok((new_conn, new_stream)) => {
-                    conn = new_conn;
+                Ok(new_stream) => {
                     stream = new_stream;
                     reopen = false;
                     next_send = Instant::now();
@@ -1577,9 +1476,6 @@ fn run_dial_nat_inner(
             }
         }
         let event = wait_until(&mut endpoint, next_send)?;
-        if let Some(ev) = &event {
-            writer.observe(&mut endpoint, ev);
-        }
         match event {
             Some(EndpointEvent::Nat(ev)) => {
                 if track_nat(&ev, &mut track) {
@@ -1597,14 +1493,13 @@ fn run_dial_nat_inner(
             }
             Some(EndpointEvent::StreamClosed {
                 peer_id,
-                conn_id,
-                stream_id,
+                stream: ev_stream,
                 ..
-            }) if peer_id == peer && conn_id == conn && stream_id == stream => {
+            }) if peer_id == peer && ev_stream == stream => {
                 reopen = true;
             }
             None => {
-                if writer.is_pending(conn, stream) {
+                if endpoint.is_write_pending(stream) {
                     next_send = Instant::now() + BLOCKED_WAIT;
                 } else if sent >= count {
                     next_send = Instant::now() + Duration::from_millis(50);
@@ -1614,7 +1509,7 @@ fn run_dial_nat_inner(
                     if payload > 0 {
                         frame.extend(std::iter::repeat_n(0xCD, payload));
                     }
-                    match writer.write(&mut endpoint, conn, stream, frame) {
+                    match endpoint.send_stream(stream, frame) {
                         Ok(_) => {
                             outstanding.insert(sent, Instant::now());
                             next_send = Instant::now() + interval;
@@ -1632,11 +1527,10 @@ fn run_dial_nat_inner(
             }
             Some(EndpointEvent::StreamData {
                 peer_id,
-                conn_id,
-                stream_id,
+                stream: ev_stream,
                 data,
                 ..
-            }) if peer_id == peer && conn_id == conn && stream_id == stream => {
+            }) if peer_id == peer && ev_stream == stream => {
                 frames.push(&data);
                 while let Some(frame) = frames.pop(frame_len) {
                     if frame.len() < FRAME_LEN {

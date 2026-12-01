@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use minip2p::{
-    ConnectFailure, ConnectId, ConnectOutcome, ConnectionId, Ed25519Keypair, Endpoint, EndpointEvent, NatConfig,
-    NatEvent, Path, PeerAddr, PeerId, ReservationPolicy, StreamId,
+    ConnectFailure, ConnectId, ConnectOutcome, Ed25519Keypair, Endpoint, EndpointEvent, NatConfig,
+    NatEvent, Path, PeerAddr, PeerId, ReservationPolicy,
 };
 
 use crate::common::{
@@ -190,13 +190,13 @@ fn echo_n(
 ) -> Result<(u64, u64, u64, u64, Vec<u64>), String> {
     let resp_peer = eps[resp].peer_id().clone();
     let init_peer = eps[init].peer_id().clone();
-    let (conn, stream) = eps[init]
+    let stream = eps[init]
         .open_stream(&resp_peer, ECHO_PROTOCOL)
         .map_err(|e| format!("open_stream: {e}"))?;
 
     let until = Instant::now() + Duration::from_secs(10);
     let mut init_ready = false;
-    let mut resp_stream: Option<(ConnectionId, StreamId)> = None;
+    let mut resp_stream: Option<minip2p::StreamKey> = None;
     while !init_ready || resp_stream.is_none() {
         if Instant::now() >= until {
             return Err("echo stream never became ready".into());
@@ -205,15 +205,13 @@ fn echo_n(
         for ev in &step[init] {
             if let EndpointEvent::StreamReady {
                 peer_id,
-                conn_id,
-                stream_id,
+                stream: ready,
                 protocol_id,
                 initiated_locally: true,
                 ..
             } = ev
                 && *peer_id == resp_peer
-                && *conn_id == conn
-                && *stream_id == stream
+                && *ready == stream
                 && protocol_id == ECHO_PROTOCOL
             {
                 init_ready = true;
@@ -222,8 +220,7 @@ fn echo_n(
         for ev in &step[resp] {
             if let EndpointEvent::StreamReady {
                 peer_id,
-                conn_id,
-                stream_id,
+                stream: ready,
                 protocol_id,
                 initiated_locally: false,
                 ..
@@ -231,11 +228,11 @@ fn echo_n(
                 && *peer_id == init_peer
                 && protocol_id == ECHO_PROTOCOL
             {
-                resp_stream = Some((*conn_id, *stream_id));
+                resp_stream = Some(*ready);
             }
         }
     }
-    let (resp_conn, resp_stream) = resp_stream.expect("responder stream");
+    let resp_stream = resp_stream.expect("responder stream");
 
     let mut frames = FrameBuf::default();
     let mut outstanding: HashMap<u64, Instant> = HashMap::new();
@@ -256,7 +253,7 @@ fn echo_n(
             let frame = encode_header(sent, t0.elapsed().as_millis() as u64);
             let len = frame.len() as u64;
             eps[init]
-                .send_stream(conn, stream, frame)
+                .send_stream(stream, frame)
                 .map_err(|e| format!("send_stream seq {sent}: {e}"))?;
             bytes_sent += len;
             outstanding.insert(sent, Instant::now());
@@ -265,31 +262,27 @@ fn echo_n(
         for ev in &step[resp] {
             if let EndpointEvent::StreamData {
                 peer_id,
-                conn_id,
-                stream_id,
+                stream: ev_stream,
                 data,
                 ..
             } = ev
                 && *peer_id == init_peer
-                && *conn_id == resp_conn
-                && *stream_id == resp_stream
+                && *ev_stream == resp_stream
             {
                 eps[resp]
-                    .send_stream(resp_conn, resp_stream, data.clone())
+                    .send_stream(resp_stream, data.clone())
                     .map_err(|e| format!("responder echo send: {e}"))?;
             }
         }
         for ev in &step[init] {
             if let EndpointEvent::StreamData {
                 peer_id,
-                conn_id,
-                stream_id,
+                stream: ev_stream,
                 data,
                 ..
             } = ev
                 && *peer_id == resp_peer
-                && *conn_id == conn
-                && *stream_id == stream
+                && *ev_stream == stream
             {
                 bytes_recv += data.len() as u64;
                 frames.push(data);

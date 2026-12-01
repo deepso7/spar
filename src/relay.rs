@@ -6,7 +6,7 @@ use std::thread;
 use std::time::Duration;
 
 use minip2p::{
-    Bytes, ConnectionId, Endpoint, EndpointEvent, EndpointWaitOutcome, PeerAddr, PeerId, StreamId,
+    Bytes, Endpoint, EndpointEvent, EndpointWaitOutcome, PeerAddr, PeerId, StreamKey,
 };
 use minip2p_relay::{
     decode_frame, encode_frame, FrameDecode, HopMessage, HopMessageType, Peer, Reservation, Status,
@@ -15,9 +15,8 @@ use minip2p_relay::{
 
 use crate::common::{Forwarder, TransportKind};
 
-/// Stream ids are per connection since minip2p 0.8, so a stream is (conn, stream).
-type Sid = (ConnectionId, StreamId);
-type Key = (PeerId, Sid);
+/// A stream is named by one StreamKey (conn + id) since ADR 0030.
+type Key = (PeerId, StreamKey);
 
 struct Pending {
     hop: Key,
@@ -82,9 +81,8 @@ fn stop_connect(initiator: &PeerId) -> Vec<u8> {
 
 impl Hop {
     fn send(&mut self, ep: &mut Endpoint, key: &Key, data: impl Into<Bytes>) -> Result<(), String> {
-        let (conn, stream) = key.1;
         self.fwd
-            .send(ep, conn, stream, data)
+            .send(ep, key.1, data)
             .map_err(|e| e.to_string())
     }
 
@@ -93,50 +91,45 @@ impl Hop {
         match event {
             EndpointEvent::StreamReady {
                 peer_id,
-                conn_id,
-                stream_id,
+                stream,
                 protocol_id,
                 initiated_locally: false,
                 ..
             } if protocol_id == HOP_PROTOCOL_ID => {
-                self.hop_buf.entry((peer_id, (conn_id, stream_id))).or_default();
+                self.hop_buf.entry((peer_id, stream)).or_default();
             }
             EndpointEvent::StreamReady {
                 peer_id,
-                conn_id,
-                stream_id,
+                stream,
                 protocol_id,
                 initiated_locally: true,
                 ..
             } if protocol_id == STOP_PROTOCOL_ID => {
-                let key = (peer_id, (conn_id, stream_id));
+                let key = (peer_id, stream);
                 let bytes = stop_connect(&self.pending.get(&key).ok_or("STOP ready without CONNECT")?.hop.0);
                 self.send(ep, &key, bytes)
                     .map_err(|e| format!("send STOP CONNECT: {e}"))?;
             }
             EndpointEvent::StreamData {
                 peer_id,
-                conn_id,
-                stream_id,
+                stream,
                 data,
                 ..
-            } => self.on_data(ep, (peer_id, (conn_id, stream_id)), data)?,
+            } => self.on_data(ep, (peer_id, stream), data)?,
             EndpointEvent::StreamRemoteWriteClosed {
                 peer_id,
-                conn_id,
-                stream_id,
+                stream,
                 ..
             } => {
-                if let Some((_, (c, s))) = self.bridge.get(&(peer_id, (conn_id, stream_id))).cloned() {
-                    let _ = self.fwd.close_write(ep, c, s);
+                if let Some((_, other)) = self.bridge.get(&(peer_id, stream)).cloned() {
+                    let _ = self.fwd.close_write(ep, other);
                 }
             }
             EndpointEvent::StreamClosed {
                 peer_id,
-                conn_id,
-                stream_id,
+                stream,
                 ..
-            } => self.drop_stream(ep, &(peer_id, (conn_id, stream_id))),
+            } => self.drop_stream(ep, &(peer_id, stream)),
             EndpointEvent::ConnectionClosed { peer_id, .. } => {
                 let dead: Vec<_> = self
                     .bridge
@@ -261,13 +254,13 @@ impl Hop {
         self.hop_buf.remove(key);
         if let Some(stop) = self.hop_to_stop.remove(key) {
             self.pending.remove(&stop);
-            self.fwd.forget(stop.1.0, stop.1.1);
-            let _ = ep.reset_stream(stop.1.0, stop.1.1);
+            self.fwd.forget(ep, stop.1);
+            let _ = ep.reset_stream(stop.1);
         }
         if let Some(other) = self.bridge.remove(key) {
             self.bridge.remove(&other);
-            self.fwd.forget(other.1.0, other.1.1);
-            let _ = ep.reset_stream(other.1.0, other.1.1);
+            self.fwd.forget(ep, other.1);
+            let _ = ep.reset_stream(other.1);
         }
     }
 }

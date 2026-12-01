@@ -780,7 +780,7 @@ fn findings(results: &[DialResult], mem: &MemVerdict, deep: bool, gossip: bool, 
     }
 
     lines.push("\n### Suspected bottlenecks\n".into());
-    lines.push("- **Harness:** `FrameBuf::pop` returns a slice (no per-frame `.to_vec()`). Listener uses `HashMap<PeerId, HashSet<StreamId>>` and moves `data` into `send_stream`.".into());
+    lines.push("- **Harness:** `FrameBuf::pop` returns a slice (no per-frame `.to_vec()`). Listener uses `HashMap<PeerId, HashSet<StreamKey>>` and moves `data` into `send_stream`.".into());
     lines.push("- **Harness:** Endpoint-per-dial in reconnect churn is intentional (unique PeerId dial/drop). Each iter pays handshake + identify + stream open.".into());
     lines.push("- **Library:** Builtin ping API returns **milliseconds only**; sub-ms pings collapse to 0/1. Echo path uses µs.".into());
     lines.push("- **Library:** Identify (`PeerReady`) is optional before `open_stream`; spar still waits for it on loopback dials to keep identify_ms in reports.".into());
